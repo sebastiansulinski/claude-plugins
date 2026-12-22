@@ -47,6 +47,9 @@ ACCOUNT_BOUND_FIELDS = (
 FRESH_SECONDS = 1800
 KEEP_BACKUPS = 3
 GROUP_SCOPES = "dframe-group-scopes"
+CODE_SECTIONS = "dframe-code-sections"
+SCOPED_LAYOUT_KEYS = (GROUP_SCOPES, CODE_SECTIONS)
+PROJECTS_ORDER = "code-projects-order"
 COMMIT_STEPS = ("move-live-out", "move-staged-in", "write-config", "verify")
 APPLY_CHECKPOINTS = (
     "backup-done",
@@ -237,13 +240,28 @@ def discover_scopes(env: Env) -> list[str]:
     return scopes
 
 
+def was_cleared(record: dict) -> bool:
+    """A session cleared and not used since: no current conversation, only the ones it left behind."""
+    prior = record.get("priorCliSessionIds")
+    return (
+        record.get("cliSessionId") is None
+        and isinstance(prior, list)
+        and bool(prior)
+        and all(isinstance(item, str) and item for item in prior)
+    )
+
+
 def read_records(folder: Path) -> dict:
     records = {}
     for path in sorted(folder.glob("local_*.json")):
         record = read_json(path)
         if not isinstance(record, dict) or record.get("sessionId") != path.stem:
             raise SwitchError(f"{path} is not a session record for {path.stem}")
-        if not isinstance(record.get("cliSessionId"), str) and record.get("transcriptUnavailable") is not True:
+        if (
+            not isinstance(record.get("cliSessionId"), str)
+            and record.get("transcriptUnavailable") is not True
+            and not was_cleared(record)
+        ):
             raise SwitchError(f"{path} has neither a conversation nor transcriptUnavailable")
         records[path.stem] = record
     return records
@@ -359,17 +377,18 @@ def preview(env: Env, source: str, target: str) -> dict:
     source_dir, target_dir = scope_path(env, source), scope_path(env, target)
     source_records, target_records = read_records(source_dir), read_records(target_dir)
     transcripts = transcript_index(env)
-    problems = {"missingTranscripts": [], "transcriptUnavailable": [], "brokenParents": []}
+    problems = {"missingTranscripts": [], "transcriptUnavailable": [], "cleared": [], "brokenParents": []}
     for record in source_records.values():
         title = record.get("title") or record["sessionId"]
         if record.get("transcriptUnavailable") is True and not record.get("cliSessionId"):
             problems["transcriptUnavailable"].append(title)
+        elif was_cleared(record):
+            problems["cleared"].append(title)
         elif record.get("cliSessionId") not in transcripts:
             problems["missingTranscripts"].append(title)
         parent = (record.get("spawnedFrom") or {}).get("sessionId")
         if parent and parent not in source_records:
             problems["brokenParents"].append(title)
-    groups = group_scopes(env)
     queued = target_dir / "waiting-input"
     backlog = read_json(target_dir / "backlog/tasks.json", {}) or {}
     not_copied = [
@@ -395,8 +414,8 @@ def preview(env: Env, source: str, target: str) -> dict:
             "target": len((read_json(target_dir / "scheduled-tasks.json", {}) or {}).get("scheduledTasks") or []),
         },
         "groups": {
-            "source": len((groups.get(source) or {}).get("groups") or []),
-            "target": len((groups.get(target) or {}).get("groups") or []),
+            "source": count_groups(sidebar_layout(env, source)),
+            "target": count_groups(sidebar_layout(env, target)),
         },
         "notCopied": not_copied,
         "problems": problems,
@@ -407,23 +426,45 @@ def preview(env: Env, source: str, target: str) -> dict:
 # --- sidebar groups ------------------------------------------------------------------------------
 
 
-def group_scopes(env: Env, config_path: Path | None = None) -> dict:
+def sidebar_prefs(env: Env, config_path: Path | None = None) -> dict:
     config = read_json(config_path or env.desktop_config)
     if config is None:
         raise SwitchError(f"{config_path or env.desktop_config} is missing; the app's layout has changed")
     prefs = (config.get("preferences") or {}).get("epitaxyPrefs")
     if not isinstance(prefs, dict):
         raise SwitchError("the app's sidebar preferences (epitaxyPrefs) were not found; its layout has changed")
-    return prefs.get(GROUP_SCOPES) or {}
+    return prefs
 
 
-def write_group_entry(env: Env, scope: str, value) -> None:
+def sidebar_layout(env: Env, scope: str, config_path: Path | None = None) -> dict:
+    """Everything the app keeps about one account's sidebar outside its session folder. None means not set."""
+    prefs = sidebar_prefs(env, config_path)
+    return {
+        **{key: (prefs.get(key) or {}).get(scope) for key in SCOPED_LAYOUT_KEYS},
+        PROJECTS_ORDER: prefs.get(f"{PROJECTS_ORDER}.{scope.split('/')[0]}"),
+    }
+
+
+def count_groups(layout: dict) -> int:
+    """The user's own sections. Newer app versions keep them in CODE_SECTIONS and leave GROUP_SCOPES behind."""
+    if layout[CODE_SECTIONS] is not None:
+        return sum(section.get("kind") == "manual" for section in layout[CODE_SECTIONS].get("sections") or [])
+    return len((layout[GROUP_SCOPES] or {}).get("groups") or [])
+
+
+def write_sidebar_layout(env: Env, scope: str, layout: dict) -> None:
     config = read_json(env.desktop_config)
-    scopes = config["preferences"]["epitaxyPrefs"].setdefault(GROUP_SCOPES, {})
-    if value is None:
-        scopes.pop(scope, None)
+    prefs = config["preferences"]["epitaxyPrefs"]
+    for key in SCOPED_LAYOUT_KEYS:
+        if layout[key] is not None:
+            prefs.setdefault(key, {})[scope] = layout[key]
+        elif key in prefs:
+            prefs[key].pop(scope, None)
+    order_key = f"{PROJECTS_ORDER}.{scope.split('/')[0]}"
+    if layout[PROJECTS_ORDER] is not None:
+        prefs[order_key] = layout[PROJECTS_ORDER]
     else:
-        scopes[scope] = value
+        prefs.pop(order_key, None)
     write_json_atomic(env.desktop_config, config)
 
 
@@ -625,15 +666,15 @@ def verify(env: Env, operation_id: str) -> None:
     live = scope_path(env, journal["target"])
     if file_hashes(live) != journal["expected"]:
         raise SwitchError("the target account folder does not match what was staged")
-    if group_scopes(env).get(journal["target"]) != journal["expectedGroups"]:
-        raise SwitchError("the target account's sidebar groups do not match the source")
+    if sidebar_layout(env, journal["target"]) != journal["expectedLayout"]:
+        raise SwitchError("the target account's sidebar sections do not match the source")
     if journal.get("source"):
         manifest = read_json(env.backups / operation_id / "manifest.json")
         if file_hashes(scope_path(env, journal["source"])) != manifest["scopes"][journal["source"]]:
             raise SwitchError("the source account folder changed during the switch")
 
 
-def run_engine(env: Env, operation_id: str, stage: Callable[[Path], None], expected_groups, allow_full_copy: bool):
+def run_engine(env: Env, operation_id: str, stage: Callable[[Path], None], expected_layout: dict, allow_full_copy: bool):
     """Back up, stage, commit, verify. Rolls back on any error after the commit starts."""
     folder = operation_dir(env, operation_id)
     journal = read_journal(env, operation_id)
@@ -645,12 +686,12 @@ def run_engine(env: Env, operation_id: str, stage: Callable[[Path], None], expec
     env.checkpoint("backup-done")
     stage(folder / "staging")
     env.checkpoint("staged")
-    journal.update(expected=file_hashes(folder / "staging"), expectedGroups=expected_groups)
+    journal.update(expected=file_hashes(folder / "staging"), expectedLayout=expected_layout)
     live = scope_path(env, target)
     actions = {
         "move-live-out": lambda: os.rename(live, folder / "pre"),
         "move-staged-in": lambda: os.rename(folder / "staging", live),
-        "write-config": lambda: write_group_entry(env, target, expected_groups),
+        "write-config": lambda: write_sidebar_layout(env, target, expected_layout),
         "verify": lambda: verify(env, operation_id),
     }
     try:
@@ -690,8 +731,8 @@ def rollback(env: Env, operation_id: str) -> None:
     elif not live.exists():
         shutil.copytree(env.backups / operation_id / "sessions" / journal["target"], live, symlinks=True)
     if journal.get("step") in ("write-config", "verify"):
-        saved = group_scopes(env, env.backups / operation_id / "app" / env.desktop_config.name)
-        write_group_entry(env, journal["target"], saved.get(journal["target"]))
+        saved = env.backups / operation_id / "app" / env.desktop_config.name
+        write_sidebar_layout(env, journal["target"], sidebar_layout(env, journal["target"], saved))
     remove(folder / "discarded")
     remove(folder / "staging")
     journal.update(state="rolled-back", finished=iso(env.now()))
@@ -800,8 +841,8 @@ def command_apply(env: Env, args) -> int:
         if report["copy"] != journal["sourceSessions"]:
             print(f"The source now has {report['copy']} sessions (was {journal['sourceSessions']} at preview).")
         source_dir = scope_path(env, journal["source"])
-        groups = group_scopes(env).get(journal["source"])
-        run_engine(env, operation_id, lambda staging: stage_apply(source_dir, staging), groups, args.allow_full_copy)
+        layout = sidebar_layout(env, journal["source"])
+        run_engine(env, operation_id, lambda staging: stage_apply(source_dir, staging), layout, args.allow_full_copy)
     print(
         f"Done: {report['copy']} sessions mirrored onto {journal['targetEmail']}, "
         f"{len(report['remove'])} removed from its sidebar (kept in the backup).\n"
@@ -866,7 +907,7 @@ def command_restore(env: Env, args) -> int:
         manifest = read_json(backup_folder / "manifest.json")
         target = manifest["target"]
         saved_dir = backup_folder / "sessions" / target
-        saved_groups = group_scopes(env, backup_folder / "app" / env.desktop_config.name).get(target)
+        saved_layout = sidebar_layout(env, target, backup_folder / "app" / env.desktop_config.name)
         live_count = len(read_records(scope_path(env, target)))
         print(
             f"Restore {target} from backup {backup_folder.name}: {len(read_records(saved_dir))} sessions "
@@ -883,7 +924,7 @@ def command_restore(env: Env, args) -> int:
         def stage(staging: Path) -> None:
             shutil.copytree(saved_dir, staging, symlinks=True)
 
-        run_engine(env, operation_id, stage, saved_groups, args.allow_full_copy)
+        run_engine(env, operation_id, stage, saved_layout, args.allow_full_copy)
         recovered = recover_shared_files(env, backup_folder, target, args.recover_missing_transcripts)
     print(f"Restored {target} from {backup_folder.name}.")
     for path in recovered:

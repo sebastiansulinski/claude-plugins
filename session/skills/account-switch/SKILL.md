@@ -55,7 +55,7 @@ The output is JSON. Act on the exit code:
   - how many sessions are copied, and which of the target's sessions leave its sidebar (by title);
   - scheduled tasks and sidebar groups;
   - problems that already exist (missing conversations, sessions without history, sub-sessions whose main session
-    is gone);
+    is gone), and `cleared` sessions, which are copied as they are: empty, with the earlier conversation still on disk;
   - queued input or backlog items in the target that will be replaced;
   - `notCopied`, if any.
 

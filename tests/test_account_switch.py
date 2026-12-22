@@ -69,6 +69,14 @@ class Home:
                             SOURCE: {"groups": [{"id": "cg-1", "name": "Flow"}], "assignments": {SELF: "cg-1"}},
                             TARGET: {"groups": [{"id": "cg-old", "name": "Old"}], "assignments": {}},
                         },
+                        "dframe-code-sections": {
+                            SOURCE: {"sections": [{"id": "pinned", "kind": "pinned"},
+                                                  {"id": "cg-1", "kind": "manual", "name": "Flow", "members": [SELF]},
+                                                  {"id": "cg-2", "kind": "manual", "name": "New", "members": []}]},
+                            TARGET: {"sections": [{"id": "cg-old", "kind": "manual", "name": "Old", "members": []}]},
+                        },
+                        f"code-projects-order.{SOURCE_ACCOUNT}": ["flow", "kin"],
+                        f"code-projects-order.{TARGET.split('/')[0]}": ["old"],
                     },
                 }
             },
@@ -158,9 +166,32 @@ class Home:
             path.stem: json.loads(path.read_text()) for path in sorted(self.scope(scope).glob("local_*.json"))
         }
 
-    def groups(self) -> dict:
+    def prefs(self) -> dict:
         data = json.loads((self.app / "claude_desktop_config.json").read_text())
-        return data["preferences"]["epitaxyPrefs"]["dframe-group-scopes"]
+        return data["preferences"]["epitaxyPrefs"]
+
+    def groups(self) -> dict:
+        """Each account's whole sidebar layout: old groups, new sections and project order."""
+        prefs = self.prefs()
+        return {
+            scope: {
+                "groups": prefs.get("dframe-group-scopes", {}).get(scope),
+                "sections": prefs.get("dframe-code-sections", {}).get(scope),
+                "projects": prefs.get(f"code-projects-order.{scope.split('/')[0]}"),
+            }
+            for scope in (SOURCE, TARGET)
+        }
+
+    def drop_prefs(self, *paths) -> None:
+        path = self.app / "claude_desktop_config.json"
+        data = json.loads(path.read_text())
+        for key, scope in paths:
+            holder = data["preferences"]["epitaxyPrefs"]
+            if scope:
+                holder[key].pop(scope)
+            else:
+                holder.pop(key)
+        self.write_json(path, data)
 
     def snapshot(self, scope: str) -> dict:
         return {
@@ -356,6 +387,7 @@ class PreviewTest(SwitchTestCase):
         self.assertEqual(report["problems"]["missingTranscripts"], ["Missing transcript"])
         self.assertEqual(report["problems"]["transcriptUnavailable"], ["No history"])
         self.assertEqual(report["problems"]["brokenParents"], ["Orphan"])
+        self.assertEqual(report["groups"], {"source": 2, "target": 1})
         self.assertEqual(report["target"]["queuedInput"], [SELF])
         self.assertEqual(report["target"]["backlogItems"], 1)
 
@@ -364,8 +396,59 @@ class PreviewTest(SwitchTestCase):
         code = self.run_cli("preview", *self.identity_args(TARGET_EMAIL, "--confirm-target", TARGET))
         self.assertEqual(code, 2)
 
+    def test_a_cleared_session_is_reported_and_does_not_stop_the_preview(self):
+        self.home.write_record(SOURCE, "local_cleared", "Cleared", priorCliSessionIds=["cli-child"])
+        code = self.run_cli("preview", *self.identity_args(TARGET_EMAIL, "--confirm-target", TARGET))
+        self.assertEqual(code, 0, self.err)
+        report = self.json_out()
+        self.assertEqual(report["copy"], 6)
+        self.assertEqual(report["problems"]["cleared"], ["Cleared"])
+        self.assertEqual(report["problems"]["missingTranscripts"], ["Missing transcript"])
+
+    def test_a_record_without_any_conversation_still_stops_the_preview(self):
+        for fields in ({}, {"priorCliSessionIds": []}, {"priorCliSessionIds": [None]}, {"priorCliSessionIds": "cli"},
+                       {"cliSessionId": 7, "priorCliSessionIds": ["cli-child"]}):
+            with self.subTest(fields=fields):
+                self.home.write_record(SOURCE, "local_broken", "Broken", **fields)
+                code = self.run_cli("preview", *self.identity_args(TARGET_EMAIL, "--confirm-target", TARGET))
+                self.assertEqual(code, 2)
+                self.assertIn("local_broken.json has neither a conversation", self.err)
+
 
 class ApplyTest(SwitchTestCase):
+    def test_layout_missing_on_the_source_is_removed_from_the_target_and_restored(self):
+        self.home.drop_prefs(("dframe-group-scopes", SOURCE), (f"code-projects-order.{SOURCE_ACCOUNT}", None))
+        before = self.home.groups()
+        self.arm()
+        self.assertEqual(self.apply(), 0, self.err)
+        after = self.home.groups()
+        self.assertEqual(after[TARGET], before[SOURCE])
+        self.assertIsNone(after[TARGET]["groups"])
+        self.assertIsNone(after[TARGET]["projects"])
+        self.assertEqual(self.run_cli("restore", "--yes", "--no-reopen"), 0, self.err)
+        self.assertEqual(self.home.groups(), before)
+
+    def test_an_older_app_without_code_sections_still_switches(self):
+        self.home.drop_prefs(("dframe-code-sections", None))
+        self.arm()
+        self.assertEqual(self.apply(), 0, self.err)
+        groups = self.home.groups()
+        self.assertEqual(groups[TARGET], groups[SOURCE])
+        self.assertNotIn("dframe-code-sections", self.home.prefs())
+
+    def test_apply_and_restore_carry_cleared_sessions(self):
+        self.home.write_record(SOURCE, "local_cleared", "Cleared", priorCliSessionIds=["cli-child"], isArchived=True)
+        self.home.write_record(TARGET, "local_old_cleared", "Old cleared", priorCliSessionIds=["cli-self"])
+        before = self.home.records(TARGET)
+        self.arm()
+        self.assertEqual(self.apply(), 0, self.err)
+        self.assertEqual(self.home.records(TARGET)["local_cleared"], self.home.records(SOURCE)["local_cleared"])
+        self.assertNotIn("local_old_cleared", self.home.records(TARGET))
+        self.assertEqual(
+            self.run_cli("restore", "--yes", "--no-reopen", "--recover-missing-transcripts"), 0, self.err
+        )
+        self.assertEqual(self.home.records(TARGET), before)
+
     def test_apply_mirrors_the_source_onto_the_target(self):
         source_before = self.home.snapshot(SOURCE)
         self.arm()

@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **`session:account-switch` copies the sidebar sections of newer app versions and accepts cleared sessions**
+  (`session` Claude Code 1.5.2). The app now keeps the sidebar's sections in `dframe-code-sections` and the order of
+  its projects in `code-projects-order.<account>`. The switch only knew the older `dframe-group-scopes`, so the target
+  kept its own sections and the source's were left behind without a warning. All three are now copied, checked, rolled
+  back and restored together. A session that was cleared and not used since has no current conversation, and its
+  record stopped every preview with "has neither a conversation nor transcriptUnavailable". It is now copied as it is
+  and listed under `cleared`. A record with no trace of a conversation still stops the switch.
+
 ## [1.17.2] - 2026-11-13
 
 ### Fixed
